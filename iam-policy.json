@@ -1,0 +1,32 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "InvokeErgoThroughProfiles",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream",
+        "bedrock:Converse",
+        "bedrock:ConverseStream"
+      ],
+      "Resource": [
+        "arn:aws:bedrock:us-east-1:*:inference-profile/global.amazon.ergo-1.0",
+        "arn:aws:bedrock:us-east-1:*:inference-profile/us.amazon.ergo-1.0",
+        "arn:aws:bedrock:*::foundation-model/amazon.ergo-1.0",
+        "arn:aws:bedrock:::foundation-model/amazon.ergo-1.0"
+      ]
+    },
+    {
+      "Sid": "ReadOnlyModelCatalogForChecks",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:ListFoundationModels",
+        "bedrock:GetFoundationModel",
+        "bedrock:ListInferenceProfiles",
+        "bedrock:GetInferenceProfile"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

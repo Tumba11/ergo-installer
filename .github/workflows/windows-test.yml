@@ -1,0 +1,133 @@
+name: Windows installer test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      ERGO_HOME_CHECK: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: A. Parse check (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          $errs = $null; $tokens = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\install-windows.ps1", [ref]$tokens, [ref]$errs)
+          if ($errs.Count) { $errs | ForEach-Object { Write-Host "PARSE ERROR: $($_.Message) at line $($_.Extent.StartLineNumber)" }; exit 1 }
+          Write-Host "Parse OK, no errors."
+          python --version
+          python -m py_compile ergo-helper.py
+          Write-Host "ergo-helper.py compiles."
+
+      - name: B. DryRun (must exit 0 and create nothing)
+        shell: powershell
+        run: |
+          $home1 = Join-Path $env:USERPROFILE 'ergo-stack'
+          if (Test-Path $home1) { Write-Host "precondition failed: ergo-stack already exists"; exit 1 }
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\install-windows.ps1 -DryRun
+          $code = $LASTEXITCODE
+          Write-Host "DryRun exit code: $code"
+          if ($code -ne 0) { exit 1 }
+          if (Test-Path $home1) { Write-Host "FAIL: DryRun created $home1"; exit 1 }
+          Write-Host "PASS: DryRun exit 0 and no ergo-stack folder."
+
+      - name: C. Real install (-Yes -NoTest, fake keys, no AWS calls)
+        shell: powershell
+        env:
+          AWS_ACCESS_KEY_ID: FAKEKEYIDFORCITEST00
+          AWS_SECRET_ACCESS_KEY: fake
+          WEBUI_ADMIN_EMAIL: ci@example.com
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\install-windows.ps1 -Yes -NoTest 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath "$env:RUNNER_TEMP\install-output.txt"
+          $code = $LASTEXITCODE
+          $sw.Stop()
+          Write-Host "TIMING: install step took $([int]$sw.Elapsed.TotalSeconds) seconds"
+          Write-Host "Install exit code: $code"
+          if ($code -ne 0) { exit 1 }
+
+      - name: C2. Health checks, permissions, task type, configure-model result
+        shell: powershell
+        run: |
+          $eh = Join-Path $env:USERPROFILE 'ergo-stack'
+          $fail = 0
+          try { $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 http://127.0.0.1:4000/health/liveliness; Write-Host "LiteLLM liveliness: HTTP $($r.StatusCode) $($r.Content)" } catch { Write-Host "LiteLLM liveliness FAILED: $($_.Exception.Message)"; $fail = 1 }
+          try { $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 http://127.0.0.1:8080/; Write-Host "Open WebUI /: HTTP $($r.StatusCode)" } catch { Write-Host "Open WebUI FAILED: $($_.Exception.Message)"; $fail = 1 }
+          Write-Host "--- listening sockets"
+          Get-NetTCPConnection -State Listen -LocalPort 4000,8080 -ErrorAction SilentlyContinue | Format-Table LocalAddress,LocalPort,OwningProcess
+          foreach ($f in 'aws.env','litellm.env','openwebui.env','litellm-config.yaml','bin\start-litellm.ps1','bin\start-openwebui.ps1') {
+            Write-Host "--- icacls $f"
+            & icacls.exe (Join-Path $eh $f)
+          }
+          Write-Host "--- Scheduled Tasks"
+          $tasks = Get-ScheduledTask -TaskName 'Ergo-*' -ErrorAction SilentlyContinue
+          if ($tasks) { $tasks | Format-Table TaskName,State; Write-Host "RESULT: Scheduled Tasks were used." } else { Write-Host "RESULT: no Scheduled Tasks found" }
+          $startup = [Environment]::GetFolderPath('Startup')
+          Write-Host "Startup folder contents ($startup):"; Get-ChildItem $startup -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name)" }
+          Write-Host "--- configure-model result"
+          if (Select-String -Path "$env:RUNNER_TEMP\install-output.txt" -Pattern 'configure-model: model .* ready with File Context on' -Quiet) { Write-Host "RESULT: configure-model SUCCEEDED" } else { Write-Host "RESULT: configure-model did NOT report success"; Select-String -Path "$env:RUNNER_TEMP\install-output.txt" -Pattern 'configure-model|WARNING' | ForEach-Object { Write-Host $_.Line } }
+          Write-Host "--- stale secret check: master key must not appear in logs"
+          $mk = (Get-Content "$eh\litellm.env" | Select-Object -First 1).Split('=')[1]
+          $hit = Select-String -Path "$eh\logs\*" -SimpleMatch $mk -ErrorAction SilentlyContinue
+          if ($hit) { Write-Host "WARNING: master key found in logs" } else { Write-Host "OK: master key not in logs" }
+          if ($fail) { exit 1 }
+
+      - name: D. VerifyOnly (-NoTest)
+        shell: powershell
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\install-windows.ps1 -VerifyOnly -NoTest
+          Write-Host "VerifyOnly exit code: $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: E. Uninstall and confirm tasks removed
+        shell: powershell
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\install-windows.ps1 -Uninstall
+          Write-Host "Uninstall exit code: $LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Start-Sleep -Seconds 5
+          $left = Get-ScheduledTask -TaskName 'Ergo-*' -ErrorAction SilentlyContinue
+          if ($left) { Write-Host "FAIL: tasks still present"; $left | Format-Table TaskName,State; exit 1 }
+          $startup = [Environment]::GetFolderPath('Startup')
+          if (Get-ChildItem $startup -Filter 'Ergo-*.cmd' -ErrorAction SilentlyContinue) { Write-Host "FAIL: startup files remain"; exit 1 }
+          $conn = Get-NetTCPConnection -State Listen -LocalPort 4000,8080 -ErrorAction SilentlyContinue
+          if ($conn) { Write-Host "FAIL: ports still listening"; $conn | Format-Table LocalPort,OwningProcess; exit 1 }
+          Write-Host "PASS: tasks removed, ports closed."
+          if (Test-Path (Join-Path $env:USERPROFILE 'ergo-stack\aws.env')) { Write-Host "PASS: data and keys kept as documented." }
+
+      - name: Collect logs and diagnostics
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $eh = Join-Path $env:USERPROFILE 'ergo-stack'
+          $dst = Join-Path $env:GITHUB_WORKSPACE 'ergo-logs'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          if (Test-Path "$eh\logs") { Copy-Item "$eh\logs\*" $dst -Force }
+          Copy-Item "$env:RUNNER_TEMP\install-output.txt" $dst -Force -ErrorAction SilentlyContinue
+          foreach ($f in 'litellm.log','openwebui.log') {
+            Write-Host "=================== tail of $f"
+            if (Test-Path "$eh\logs\$f") { Get-Content "$eh\logs\$f" -Tail 80 } else { Write-Host "(missing)" }
+          }
+          Write-Host "=================== task state"
+          Get-ScheduledTask -TaskName 'Ergo-*' -ErrorAction SilentlyContinue | ForEach-Object { $_ | Get-ScheduledTaskInfo | Format-List TaskName,LastRunTime,LastTaskResult }
+          Write-Host "=================== ergo processes"
+          Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*ergo-stack*' } | ForEach-Object { Write-Host "$($_.ProcessId) $($_.Name) $($_.CommandLine)" }
+          Write-Host "=================== listeners"
+          Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -in 4000,8080 } | Format-Table LocalAddress,LocalPort,OwningProcess
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ergo-logs
+          path: ergo-logs
+          if-no-files-found: warn

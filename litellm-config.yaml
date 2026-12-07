@@ -1,0 +1,24 @@
+# LiteLLM proxy config for the Ergo stack.
+# LiteLLM is the translator between Open WebUI (OpenAI style) and Amazon Bedrock (Converse API).
+# No secrets live in this file. Keys come from environment variables at start time.
+#
+# The model line uses the Bedrock "converse" route and an inference profile ID.
+# Ergo 1.0 cannot be called with its base ID (amazon.ergo-1.0), only through a profile:
+#   global.amazon.ergo-1.0   (Global, $1 in / $3 out per 1M tokens, used on the reference install)
+#   us.amazon.ergo-1.0       (US only, $1.10 in / $3.30 out per 1M tokens)
+# To use another model, change the part after bedrock/converse/ and the IAM policy to match.
+# Example alternative (untested by us): bedrock/converse/us.amazon.nova-micro-v1:0
+model_list:
+  - model_name: ergo
+    litellm_params:
+      model: bedrock/converse/global.amazon.ergo-1.0
+      aws_region_name: us-east-1
+      aws_access_key_id: os.environ/AWS_ACCESS_KEY_ID
+      aws_secret_access_key: os.environ/AWS_SECRET_ACCESS_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+litellm_settings:
+  drop_params: true
+  telemetry: false

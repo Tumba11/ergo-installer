@@ -1,0 +1,56 @@
+# Alternative to the no-Docker scripts. UNTESTED by us: our reference installs ran without Docker.
+# Same shape as the script install: Open WebUI -> LiteLLM -> Amazon Bedrock.
+#
+# Use:
+#   cp .env.example .env      (then fill in real values, never commit .env)
+#   docker compose up -d
+#   open http://localhost:8080
+#
+# Both ports are bound to 127.0.0.1 so only this computer can reach them.
+# Docker Desktop is free for personal use and small businesses; larger companies need a paid license.
+name: ergo
+
+services:
+  litellm:
+    image: ghcr.io/berriai/litellm:v1.112.2   # matches the Python pin litellm==1.112.2; confirmed Dec 6, 2026 (release notes, GitHub release, GHCR manifest)
+    restart: unless-stopped
+    env_file: .env   # LiteLLM needs the AWS keys and the master key
+    environment:
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    command: ["--config", "/app/config.yaml", "--host", "0.0.0.0", "--port", "4000"]
+    volumes:
+      - ./litellm-config.yaml:/app/config.yaml:ro
+    ports:
+      - "127.0.0.1:4000:4000"
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:0.13.5   # version verified on the reference install
+    restart: unless-stopped
+    depends_on:
+      - litellm
+    # No env_file here on purpose: Open WebUI should never see your AWS keys.
+    # Values below are filled from .env by compose variable substitution.
+    environment:
+      OPENAI_API_BASE_URL: http://litellm:4000/v1
+      OPENAI_API_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY:?set WEBUI_SECRET_KEY in .env}
+      WEBUI_ADMIN_NAME: ${WEBUI_ADMIN_NAME:-Admin}
+      WEBUI_ADMIN_EMAIL: ${WEBUI_ADMIN_EMAIL:?set WEBUI_ADMIN_EMAIL in .env}
+      WEBUI_ADMIN_PASSWORD: ${WEBUI_ADMIN_PASSWORD:?set WEBUI_ADMIN_PASSWORD in .env}
+      DEFAULT_MODELS: ergo
+      ENABLE_SIGNUP: "false"
+      ENABLE_OLLAMA_API: "false"
+      WEBUI_AUTH: "True"
+      # PDF fix for Open WebUI 0.13.x: hand the whole file text to the model.
+      # Also turn on the "File Context" capability on the model (see README).
+      RAG_FULL_CONTEXT: "true"
+      SCARF_NO_ANALYTICS: "true"
+      DO_NOT_TRACK: "true"
+      ANONYMIZED_TELEMETRY: "false"
+    volumes:
+      - open-webui-data:/app/backend/data
+    ports:
+      - "127.0.0.1:8080:8080"
+
+volumes:
+  open-webui-data:
