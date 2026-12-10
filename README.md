@@ -6,6 +6,8 @@ A one-click installer for a private AI chat window on your own computer. No code
 
 Open WebUI and LiteLLM both listen on your computer only (127.0.0.1). Nothing is opened to the internet. You pay Amazon only when you send a message, and a short chat is usually well under a cent.
 
+![How the Ergo installer works: browser to Open WebUI to LiteLLM to Amazon Bedrock, with the installer, helper, secrets, and IAM policy](docs/images/architecture.png)
+
 [![Windows installer test](../../actions/workflows/windows-test.yml/badge.svg)](../../actions/workflows/windows-test.yml)
 
 ## Status
@@ -76,9 +78,11 @@ On a Mac you need `install-mac.sh` and `ergo-helper.py` in the same folder. On W
    ```
    bash install-mac.sh
    ```
-5. It asks for your Access key ID, your Secret access key (hidden as you type, press Return), and an email for your local login. Any email works and it never leaves your Mac.
-6. Around step 4 it installs the two programs and goes quiet for a few minutes. That is normal. Do not close the window.
-7. At the end it asks if you want to send one tiny test message to Ergo. It is the only step that reaches AWS and costs a fraction of a cent. Type `y` or `n`.
+5. It asks for your Access key ID and your Secret access key (hidden as you type, press Return).
+6. It then offers one tiny test message to Ergo to check those keys before the long install. It costs a fraction of a cent. Type `y`. If the check fails, the installer stops and shows why (wrong key, missing permission, or an account AWS has not opened Bedrock to yet), so you are not waiting through a 10 minute install for nothing.
+7. It asks whether to store the secret key in the macOS Keychain instead of a file. Press Return for yes. The `aws.env` file then holds only the key ID and region.
+8. It asks for an email for your local login. Any email works and it never leaves your Mac.
+9. Around step 5 it installs the two programs and goes quiet for a few minutes. That is normal. Do not close the window.
 
 If a pop-up asks you to install Command Line Developer Tools, click Cancel. Nothing here needs it.
 
@@ -132,7 +136,7 @@ Stop it and remove auto-start, keeping your chats and keys:
 
 Delete everything, including chats and saved keys (cannot be undone):
 
-- Mac: `rm -rf ~/ergo-stack`
+- Mac: `rm -rf ~/ergo-stack`, and if you stored the key in the Keychain: `security delete-generic-password -s com.ergo.aws`
 - Windows: `Remove-Item -Recurse -Force "$env:USERPROFILE\ergo-stack"`
 
 This does not touch AWS. To fully clean up, delete the access key (and the user) in AWS.
@@ -141,7 +145,7 @@ This does not touch AWS. To fully clean up, delete the access key (and the user)
 
 The installer is safe to run again. It keeps existing key and login files.
 
-- **Test message failed.** Usual causes: a brand-new AWS account still activating, a mistyped key, or the model not being available in your region (default `us-east-1`). If you pasted a wrong key, delete `aws.env` in the `ergo-stack` folder and run the installer again. Re-check with `bash install-mac.sh --verify-only --test` (Mac) or `powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -VerifyOnly -Test` (Windows).
+- **Test message failed.** Usual causes: a brand-new AWS account still activating (`Access to Bedrock models is not allowed for this account`), a mistyped key, or the model not being available in your region (default `us-east-1`). On a Mac the installer checks this before the long install and prints the reason. If you pasted a wrong key, delete `aws.env` in the `ergo-stack` folder (Mac with Keychain: also run `security delete-generic-password -s com.ergo.aws`) and run the installer again. Re-check with `bash install-mac.sh --verify-only --test` (Mac) or `powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -VerifyOnly -Test` (Windows).
 - **Access denied (403).** Missing permissions or a new-account hold. If you used the tighter policy, try `AmazonBedrockFullAccess`.
 - **"LiteLLM did not start" or "Open WebUI did not start."** Read the logs in the `logs` folder inside `ergo-stack`. Mac: `litellm.err.log` and `openwebui.err.log`. Windows: `litellm.log` and `openwebui.log`.
 - **Port 8080 in use.** Quit the other program, or use another port, for example `OWUI_PORT=8081 bash install-mac.sh`, then browse to port 8081.
@@ -156,7 +160,7 @@ The installer is safe to run again. It keeps existing key and login files.
 | `install-mac.sh` | macOS installer. Installs `uv`, two Python 3.11 environments under `~/ergo-stack`, writes the LiteLLM config and locked env files, and two launchd agents that start at login. Options: `--dry-run`, `--yes`, `--test`, `--no-test`, `--verify-only`, `--uninstall`. |
 | `install-windows.ps1` | The same for Windows, using Scheduled Tasks at logon. Options: `-DryRun`, `-Yes`, `-Test`, `-NoTest`, `-VerifyOnly`, `-Uninstall`. |
 | `Ergo-Windows-Installer.zip` | Windows files bundled for download: script, helper, README, IAM policies, and license. |
-| `ergo-helper.py` | Small helper (standard library only). `configure-model` turns on File Context for Ergo. `test-chat` sends the one paid test message. |
+| `ergo-helper.py` | Small helper. `configure-model` turns on File Context for Ergo. `test-chat` sends the paid test message through LiteLLM. `check-aws` sends it straight to Bedrock before the long install (needs `boto3`, which the Mac installer supplies with `uv run`). |
 | `litellm-config.yaml` | LiteLLM model entry (`bedrock/converse/global.amazon.ergo-1.0`, region `us-east-1`). Reads keys from environment variables, never from the file. |
 | `docker-compose.yml` | Optional Docker version (untested). Images pinned to Open WebUI `0.13.5` and LiteLLM `v1.112.2`, both bound to 127.0.0.1. |
 | `.env.example` | Placeholders only, for the Docker option. The scripts write real env files themselves with owner-only permissions. |
@@ -167,7 +171,7 @@ Defaults: model Amazon Ergo 1.0 (`global.amazon.ergo-1.0`) in `us-east-1`. To us
 
 ## Notes
 
-- Secrets live in owner-only env files, load at start time, and are never printed or passed on a command line.
+- Secrets live in owner-only env files (or, on a Mac if you choose, the login Keychain), load at start time, and are never printed or passed on a command line.
 - Open WebUI's name and branding are left alone, per its license.
 - This is an unofficial community installer. It is not affiliated with or endorsed by Amazon, LiteLLM, or Open WebUI.
 

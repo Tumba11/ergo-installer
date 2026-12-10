@@ -6,7 +6,8 @@
 # Both run as user-level launchd agents that start at login and restart if they stop.
 #
 # It does NOT create an AWS account, users, keys, or budgets. Do those first (see README.md).
-# It sends nothing to AWS unless you say yes to the one small test message at the end.
+# It sends nothing to AWS unless you say yes to the one small test message, asked right after you
+# enter your keys so a bad key or a blocked account stops the script before the long install.
 #
 # Usage:  bash install-mac.sh [--dry-run] [--yes] [--test | --no-test] [--verify-only] [--uninstall]
 #   --dry-run      print what would happen, change nothing
@@ -33,6 +34,9 @@ AWS_REGION="${AWS_REGION:-us-east-1}"
 ERGO_MODEL_ID="${ERGO_MODEL_ID:-global.amazon.ergo-1.0}"
 OPEN_WEBUI_VERSION="${OPEN_WEBUI_VERSION:-0.13.5}"
 LITELLM_VERSION="${LITELLM_VERSION:-1.112.2}"
+BOTO3_VERSION=1.44.22
+UV_VERSION=0.13.13
+KEYCHAIN_SERVICE="com.ergo.aws"
 OWUI_PORT="${OWUI_PORT:-8080}"
 LITELLM_PORT="${LITELLM_PORT:-4000}"
 LABEL_LITELLM="com.ergo.litellm"
@@ -49,7 +53,7 @@ for arg in "$@"; do
     --no-test) RUN_TEST=no ;;
     --verify-only) VERIFY_ONLY=1 ;;
     --uninstall) UNINSTALL=1 ;;
-    -h|--help) sed -n '2,27p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "Unknown option: $arg (try --help)"; exit 2 ;;
   esac
 done
@@ -62,6 +66,11 @@ ask_yes() { # ask_yes "question" -> 0 if yes. Never auto-yes: used for the paid 
   [ "$ASSUME_YES" = 1 ] && return 1
   local reply; read -r -p "$1 [y/N] " reply || true
   case "$reply" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+ask_default_yes() { # ask_default_yes "question" -> 0 unless the answer is no. --yes answers no.
+  [ "$ASSUME_YES" = 1 ] && return 1
+  local reply; read -r -p "$1 [Y/n] " reply || true
+  case "$reply" in n|N|no|NO) return 1 ;; *) return 0 ;; esac
 }
 write_file() { # write_file path mode  (content on stdin)
   local path="$1" mode="$2"
@@ -92,7 +101,7 @@ if [ "$UNINSTALL" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- 1. preflight
-say "1/8 Checking this Mac"
+say "1/9 Checking this Mac"
 if [ "$(uname -s)" != "Darwin" ] && [ "${ERGO_ALLOW_NON_MAC:-0}" != 1 ]; then
   die "This script is for macOS. (Set ERGO_ALLOW_NON_MAC=1 only to test the file steps on another OS.)"
 fi
@@ -117,23 +126,83 @@ fi
 
 if [ "$SKIP_TO_TEST" = 0 ]; then
 # ---------------------------------------------------------------- 2. uv
-say "2/8 Installing uv (a tool that gives each app its own sealed Python)"
+say "2/9 Installing uv (a tool that gives each app its own sealed Python)"
 export PATH="$HOME/.local/bin:$PATH"
 if command -v uv >/dev/null 2>&1; then
   note "uv already installed: $(uv --version)"
 else
-  note "Downloading uv from astral.sh into ~/.local/bin (user level, no sudo)."
-  if [ "$DRY_RUN" = 1 ]; then note "[dry-run] curl -LsSf https://astral.sh/uv/install.sh | sh"; else curl -LsSf https://astral.sh/uv/install.sh | sh; fi
+  note "Downloading uv $UV_VERSION from astral.sh into ~/.local/bin (user level, no sudo)."
+  if [ "$DRY_RUN" = 1 ]; then note "[dry-run] curl -LsSf https://astral.sh/uv/$UV_VERSION/install.sh | sh"; else curl -LsSf "https://astral.sh/uv/$UV_VERSION/install.sh" | sh; fi
   command -v uv >/dev/null 2>&1 || [ "$DRY_RUN" = 1 ] || die "uv did not install. Open a new Terminal window and run this script again."
 fi
 
 # ---------------------------------------------------------------- 3. folders
-say "3/8 Creating folders"
+say "3/9 Creating folders"
 for d in "$ERGO_HOME" "$ERGO_HOME/data" "$ERGO_HOME/logs" "$ERGO_HOME/bin"; do run mkdir -p "$d"; done
 run chmod 700 "$ERGO_HOME"
 
-# ---------------------------------------------------------------- 4. venvs
-say "4/8 Installing Open WebUI $OPEN_WEBUI_VERSION and LiteLLM $LITELLM_VERSION (a few minutes the first time)"
+# ---------------------------------------------------------------- 4. AWS keys, checked before the long install
+say "4/9 Checking your AWS keys before the long install"
+have_aws_env=0
+if [ -f "$ERGO_HOME/aws.env" ]; then
+  note "aws.env already exists, keeping it."
+  have_aws_env=1
+  key_id="$(env_value "$ERGO_HOME/aws.env" AWS_ACCESS_KEY_ID)"
+  key_secret="$(env_value "$ERGO_HOME/aws.env" AWS_SECRET_ACCESS_KEY)"
+  if [ -z "$key_secret" ] && [ "$DRY_RUN" = 0 ]; then
+    key_secret="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$key_id" -w 2>/dev/null)" \
+      || die "aws.env has no secret key and the Keychain has none for $key_id. Delete aws.env and run this script again."
+  fi
+else
+  key_id="${AWS_ACCESS_KEY_ID:-}"; key_secret="${AWS_SECRET_ACCESS_KEY:-}"
+  if [ "$DRY_RUN" = 1 ]; then key_id="${key_id:-DRYRUN}"; key_secret="${key_secret:-DRYRUN}"; fi
+  if [ -z "$key_id" ] || [ -z "$key_secret" ]; then
+    [ "$ASSUME_YES" = 0 ] || die "--yes needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment."
+    note "Paste the access key from your Bedrock-only IAM user. Typing is hidden and nothing is echoed."
+    read -r -p "    Access key ID: " key_id
+    read -r -s -p "    Secret access key: " key_secret; echo
+  fi
+  [ -n "$key_id" ] && [ -n "$key_secret" ] || die "Both AWS values are required."
+fi
+
+do_check=0
+if [ "$RUN_TEST" = no ]; then note "Skipping the key check (--no-test)."
+elif [ "$DRY_RUN" = 1 ]; then note "[dry-run] would offer one tiny test message to check the keys (costs a fraction of a cent)"
+elif [ "$RUN_TEST" = yes ]; then do_check=1
+elif ask_yes "Check these keys with ONE tiny test message to Ergo now? It costs a fraction of a cent and catches key or account problems before the 5 to 10 minute install."; then do_check=1
+fi
+if [ "$do_check" = 1 ]; then
+  if ! AWS_ACCESS_KEY_ID="$key_id" AWS_SECRET_ACCESS_KEY="$key_secret" AWS_REGION="$AWS_REGION" ERGO_MODEL_ID="$ERGO_MODEL_ID" \
+    uv run --quiet --no-project --python 3.11 --with "boto3==$BOTO3_VERSION" "$SCRIPT_DIR/ergo-helper.py" check-aws; then
+    if [ "$have_aws_env" = 1 ]; then
+      note "To enter different keys, delete $ERGO_HOME/aws.env and the Keychain item (see README), then run this script again."
+    else
+      note "Nothing was saved, so the script will ask for your keys again next time."
+    fi
+    die "The key check failed (reason above). Stopped before the long install."
+  fi
+fi
+
+if [ "$have_aws_env" = 0 ]; then
+  secret_line="AWS_SECRET_ACCESS_KEY=$key_secret"
+  if [ "$(uname -s)" = "Darwin" ] && [ "$DRY_RUN" = 0 ] && ask_default_yes "Store the secret key in the macOS Keychain instead of a file?"; then
+    # Sent through stdin so the secret never appears in the process list.
+    printf 'add-generic-password -U -s "%s" -a "%s" -l "Ergo AWS secret key" -w "%s"\n' "$KEYCHAIN_SERVICE" "$key_id" "$key_secret" | security -i >/dev/null
+    security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$key_id" >/dev/null 2>&1 || die "Could not save the secret key to the Keychain."
+    secret_line="# AWS_SECRET_ACCESS_KEY is in the macOS Keychain, service $KEYCHAIN_SERVICE"
+    note "Secret key saved in your login Keychain as $KEYCHAIN_SERVICE (visible in Keychain Access)."
+  fi
+  write_file "$ERGO_HOME/aws.env" 600 <<EOF
+AWS_ACCESS_KEY_ID=$key_id
+$secret_line
+AWS_REGION=$AWS_REGION
+AWS_DEFAULT_REGION=$AWS_REGION
+EOF
+fi
+unset key_id key_secret secret_line
+
+# ---------------------------------------------------------------- 5. venvs
+say "5/9 Installing Open WebUI $OPEN_WEBUI_VERSION and LiteLLM $LITELLM_VERSION (a few minutes the first time)"
 if [ -x "$ERGO_HOME/venv-owui/bin/python" ]; then note "Open WebUI environment exists, reusing."; else
   run uv venv --python 3.11 "$ERGO_HOME/venv-owui"
 fi
@@ -141,10 +210,10 @@ run uv pip install --quiet --python "$ERGO_HOME/venv-owui/bin/python" "open-webu
 if [ -x "$ERGO_HOME/venv-litellm/bin/python" ]; then note "LiteLLM environment exists, reusing."; else
   run uv venv --python 3.11 "$ERGO_HOME/venv-litellm"
 fi
-run uv pip install --quiet --python "$ERGO_HOME/venv-litellm/bin/python" "litellm[proxy]==$LITELLM_VERSION" boto3
+run uv pip install --quiet --python "$ERGO_HOME/venv-litellm/bin/python" "litellm[proxy]==$LITELLM_VERSION" "boto3==$BOTO3_VERSION"
 
-# ---------------------------------------------------------------- 5. config + secrets
-say "5/8 Writing config and locked key files (only you can read them)"
+# ---------------------------------------------------------------- 6. config
+say "6/9 Writing config and locked key files (only you can read them)"
 if [ "$DRY_RUN" = 0 ]; then cp "$SCRIPT_DIR/ergo-helper.py" "$ERGO_HOME/bin/ergo-helper.py"; chmod 700 "$ERGO_HOME/bin/ergo-helper.py"; fi
 
 write_file "$ERGO_HOME/litellm-config.yaml" 600 <<EOF
@@ -161,28 +230,6 @@ litellm_settings:
   drop_params: true
   telemetry: false
 EOF
-
-# AWS keys: keep existing file; otherwise take from environment, otherwise ask (typing is hidden).
-if [ -f "$ERGO_HOME/aws.env" ]; then
-  note "aws.env already exists, keeping it."
-else
-  key_id="${AWS_ACCESS_KEY_ID:-}"; key_secret="${AWS_SECRET_ACCESS_KEY:-}"
-  if [ "$DRY_RUN" = 1 ]; then key_id="${key_id:-DRYRUN}"; key_secret="${key_secret:-DRYRUN}"; fi
-  if [ -z "$key_id" ] || [ -z "$key_secret" ]; then
-    [ "$ASSUME_YES" = 0 ] || die "--yes needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in the environment."
-    note "Paste the access key from your Bedrock-only IAM user. Typing is hidden and nothing is echoed."
-    read -r -p "    Access key ID: " key_id
-    read -r -s -p "    Secret access key: " key_secret; echo
-  fi
-  [ -n "$key_id" ] && [ -n "$key_secret" ] || die "Both AWS values are required."
-  write_file "$ERGO_HOME/aws.env" 600 <<EOF
-AWS_ACCESS_KEY_ID=$key_id
-AWS_SECRET_ACCESS_KEY=$key_secret
-AWS_REGION=$AWS_REGION
-AWS_DEFAULT_REGION=$AWS_REGION
-EOF
-  unset key_id key_secret
-fi
 
 if [ -f "$ERGO_HOME/litellm.env" ]; then note "litellm.env already exists, keeping it."; else
   write_file "$ERGO_HOME/litellm.env" 600 <<EOF
@@ -206,8 +253,8 @@ EOF
   note "Your Open WebUI login password is saved in $ERGO_HOME/openwebui.env. Copy it into your password manager, then close the file."
 fi
 
-# ---------------------------------------------------------------- 6. start scripts
-say "6/8 Writing the two start scripts"
+# ---------------------------------------------------------------- 7. start scripts
+say "7/9 Writing the two start scripts"
 write_file "$ERGO_HOME/bin/start-litellm.sh" 700 <<EOF
 #!/usr/bin/env bash
 # Started by launchd. Loads keys from locked files, then runs LiteLLM on localhost only.
@@ -215,6 +262,11 @@ set -a
 . "$ERGO_HOME/aws.env"
 . "$ERGO_HOME/litellm.env"
 set +a
+if [ -z "\${AWS_SECRET_ACCESS_KEY:-}" ]; then
+  AWS_SECRET_ACCESS_KEY="\$(/usr/bin/security find-generic-password -s $KEYCHAIN_SERVICE -a "\$AWS_ACCESS_KEY_ID" -w)" \\
+    || { echo "Could not read the AWS secret key from the Keychain." >&2; exit 1; }
+  export AWS_SECRET_ACCESS_KEY
+fi
 export LITELLM_LOCAL_MODEL_COST_MAP=True
 exec "$ERGO_HOME/venv-litellm/bin/litellm" --config "$ERGO_HOME/litellm-config.yaml" --host 127.0.0.1 --port $LITELLM_PORT
 EOF
@@ -241,8 +293,8 @@ cd "$ERGO_HOME/data"
 exec "$ERGO_HOME/venv-owui/bin/open-webui" serve --host 127.0.0.1 --port $OWUI_PORT
 EOF
 
-# ---------------------------------------------------------------- 7. launchd
-say "7/8 Setting both apps to start at login and restart if they stop"
+# ---------------------------------------------------------------- 8. launchd
+say "8/9 Setting both apps to start at login and restart if they stop"
 run mkdir -p "$AGENT_DIR"
 make_plist() { # label script out_log err_log
   write_file "$AGENT_DIR/$1.plist" 644 <<EOF
@@ -276,8 +328,8 @@ elif [ "$DRY_RUN" = 0 ]; then
   nohup bash "$ERGO_HOME/bin/start-openwebui.sh" >"$ERGO_HOME/logs/openwebui.out.log" 2>"$ERGO_HOME/logs/openwebui.err.log" &
 fi
 
-# ---------------------------------------------------------------- 8. verify
-say "8/8 Checking that both apps came up (the first start of Open WebUI can take a minute or two)"
+# ---------------------------------------------------------------- 9. verify
+say "9/9 Checking that both apps came up (the first start of Open WebUI can take a minute or two)"
 if [ "$DRY_RUN" = 1 ]; then note "[dry-run] would wait for ports $LITELLM_PORT and $OWUI_PORT"; else
   wait_for "http://127.0.0.1:$LITELLM_PORT/health/liveliness" 90 || die "LiteLLM did not start. Read $ERGO_HOME/logs/litellm.err.log"
   note "LiteLLM is up on port $LITELLM_PORT."
@@ -294,21 +346,23 @@ if [ "$DRY_RUN" = 1 ]; then note "[dry-run] would wait for ports $LITELLM_PORT a
 fi
 fi # end SKIP_TO_TEST
 
-# ---------------------------------------------------------------- paid test (only if you agree)
-do_test=0
-if [ "$RUN_TEST" = no ]; then do_test=0
-elif [ "$DRY_RUN" = 1 ]; then note "[dry-run] would offer one tiny test message (costs a fraction of a cent)"
-elif [ "$RUN_TEST" = yes ]; then do_test=1
-elif [ "$RUN_TEST" = ask ] && ask_yes "Send ONE tiny test message to Ergo now? This is the only step that reaches AWS and costs a fraction of a cent."; then do_test=1
-fi
-if [ "$do_test" = 1 ]; then
-  (
-    set -a
-    # shellcheck source=/dev/null
-    . "$ERGO_HOME/litellm.env"
-    set +a
-    LITELLM_URL="http://127.0.0.1:$LITELLM_PORT" "$ERGO_HOME/venv-litellm/bin/python" "$ERGO_HOME/bin/ergo-helper.py" test-chat
-  ) || note "The test failed. Common causes: brand-new AWS account still activating, wrong key, model not available in $AWS_REGION. See the troubleshooting section of README.md."
+# ---------------------------------------------------------------- paid end-to-end test (--verify-only, only if you agree)
+if [ "$VERIFY_ONLY" = 1 ]; then
+  do_test=0
+  if [ "$RUN_TEST" = no ]; then do_test=0
+  elif [ "$DRY_RUN" = 1 ]; then note "[dry-run] would offer one tiny test message (costs a fraction of a cent)"
+  elif [ "$RUN_TEST" = yes ]; then do_test=1
+  elif [ "$RUN_TEST" = ask ] && ask_yes "Send ONE tiny test message through LiteLLM to Ergo now? It costs a fraction of a cent."; then do_test=1
+  fi
+  if [ "$do_test" = 1 ]; then
+    (
+      set -a
+      # shellcheck source=/dev/null
+      . "$ERGO_HOME/litellm.env"
+      set +a
+      LITELLM_URL="http://127.0.0.1:$LITELLM_PORT" "$ERGO_HOME/venv-litellm/bin/python" "$ERGO_HOME/bin/ergo-helper.py" test-chat
+    ) || die "The test failed (reason above). Common causes: brand-new AWS account still activating, wrong key, model not available in $AWS_REGION. See the troubleshooting section of README.md."
+  fi
 fi
 
 say "Done"
