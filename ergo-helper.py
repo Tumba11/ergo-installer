@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Small helper used by the Ergo installers. Standard library only.
+"""Small helper used by the Ergo installers. Standard library only, except check-aws.
 
   configure-model   Sign in to local Open WebUI as the admin and make sure the model entry exists with
                     the File Context capability on (the PDF fix for Open WebUI 0.13.x).
   test-chat         Send ONE tiny message through the local LiteLLM proxy and print the reply.
-                    This is the only call that reaches AWS, and it costs a fraction of a cent.
+  check-aws         Send ONE tiny message straight to Bedrock with the keys in the environment, before
+                    the long install. Needs boto3; the macOS installer runs it with uv run --with boto3.
 
-Secrets are read from environment variables, never from the command line.
+Each test message costs a fraction of a cent. Secrets are read from environment variables, never from
+the command line.
 """
 import json
 import os
@@ -99,8 +101,55 @@ def test_chat():
     return 0
 
 
+def aws_hint(code, message):
+    if "not allowed for this account" in message:
+        return ("AWS has not opened Bedrock to this account yet. A brand-new account can take a while to "
+                "activate (see README). If it has been a day, contact AWS Support.")
+    if code in ("UnrecognizedClientException", "InvalidSignatureException", "IncompleteSignature"):
+        return "The access key ID or secret key is wrong. Copy both again from your Bedrock-only IAM user."
+    if code == "AccessDeniedException":
+        return "The keys work, but this IAM user may not call Bedrock. Attach iam-policy.json (see README)."
+    if code in ("ResourceNotFoundException", "ValidationException"):
+        return "The model may not be available in this region. Check AWS_REGION and ERGO_MODEL_ID."
+    if code in ("ThrottlingException", "ServiceQuotaExceededException"):
+        return "AWS is limiting requests right now. Wait a minute and run the installer again."
+    return "See the troubleshooting section of README.md."
+
+
+def check_aws():
+    import boto3
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    region = os.environ["AWS_REGION"]
+    model_id = os.environ["ERGO_MODEL_ID"]
+    client = boto3.client(
+        "bedrock-runtime",
+        region_name=region,
+        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
+    )
+    try:
+        client.converse(
+            modelId=model_id,
+            messages=[{"role": "user", "content": [{"text": "Reply with one short sentence saying you are ready."}]}],
+            # Same limit as test-chat: Ergo reasons first and needs room for it.
+            inferenceConfig={"maxTokens": 2000},
+        )
+    except ClientError as e:
+        error = e.response.get("Error", {})
+        code, message = error.get("Code", "?"), error.get("Message", "")
+        print("check-aws: FAILED (%s): %s" % (code, message[:300]))
+        print("check-aws: " + aws_hint(code, message))
+        return 1
+    except BotoCoreError as e:
+        print("check-aws: FAILED, could not reach AWS: %s" % e)
+        return 1
+    print("check-aws: OK. These keys can use %s in %s." % (model_id, region))
+    return 0
+
+
 if __name__ == "__main__":
-    cmds = {"configure-model": configure_model, "test-chat": test_chat}
+    cmds = {"configure-model": configure_model, "test-chat": test_chat, "check-aws": check_aws}
     if len(sys.argv) != 2 or sys.argv[1] not in cmds:
         print("usage: ergo-helper.py [%s]" % "|".join(cmds))
         sys.exit(2)
